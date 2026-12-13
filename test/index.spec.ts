@@ -19,7 +19,7 @@ function makeEnv() {
 
 function makeContainer(running = false) {
 	const health = vi.fn(async () => new Response(null, { status: 200 }));
-	const forward = vi.fn(async () => new Response("forwarded"));
+	const forward = vi.fn(async (_request: Request) => new Response("forwarded"));
 	let resolveExit!: () => void;
 	const container = {
 		running,
