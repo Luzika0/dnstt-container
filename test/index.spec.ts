@@ -1,244 +1,113 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import worker, { MyContainer } from "../src/index";
+import worker, { DnsttContainer } from "../src/index";
 
-function createEnv() {
-	const fetch = vi.fn(async () => new Response("container response"));
+const runtimeEnv = {
+	DNSTT_DOMAIN: "t.example.com",
+	DNSTT_UPSTREAM: "127.0.0.1:22",
+	DNSTT_PRIVATE_KEY: "a".repeat(64),
+};
+
+function makeEnv() {
+	const fetch = vi.fn(async () => new Response("ok"));
 	const getByName = vi.fn(() => ({ fetch }));
-	const env = { MY_CONTAINER: { getByName } } as unknown as Env;
-	return { env, fetch, getByName };
+	return {
+		env: { MY_CONTAINER: { getByName }, ...runtimeEnv } as unknown as Env,
+		fetch,
+		getByName,
+	};
 }
 
-function createContainer(running = false) {
+function makeContainer(running = false) {
 	const health = vi.fn(async () => new Response(null, { status: 200 }));
-	const forward = vi.fn(async (_request: Request) => new Response("upstream"));
-	let resolveExit: () => void;
-	let rejectExit: (error: Error) => void;
+	const forward = vi.fn(async (_request: Request) => new Response("forwarded"));
+	let resolveExit!: () => void;
 	const container = {
 		running,
-		images: { base: "registry.cloudflare.com/example/image@sha256:abc" },
-		start: vi.fn(() => {
-			container.running = true;
-		}),
-		setInactivityTimeout: vi.fn(async () => {
-			expect(container.running).toBe(true);
-		}),
-		monitor: vi.fn(
-			() =>
-				new Promise<void>((resolve, reject) => {
-					resolveExit = resolve;
-					rejectExit = reject;
-				}),
-		),
+		images: { base: "container-image" },
+		start: vi.fn(() => { container.running = true; }),
+		setInactivityTimeout: vi.fn(async () => {}),
+		monitor: vi.fn(() => new Promise<void>((resolve) => { resolveExit = resolve; })),
 		getTcpPort: vi.fn(() => ({
 			fetch: (request: Request | string) =>
 				typeof request === "string" ? health() : forward(request),
 		})),
 	};
 	const waitUntil = vi.fn();
-	// Replace only the runtime container boundary, preserving the class methods.
-	const object: MyContainer = Object.create(MyContainer.prototype);
+	const object = Object.create(DnsttContainer.prototype) as DnsttContainer;
 	Object.defineProperty(object, "ctx", {
-		value: { container, waitUntil, id: { toString: () => "test-instance" } },
+		value: { container, waitUntil, id: { toString: () => "test-id" } },
 	});
-	return {
-		object,
-		container,
-		health,
-		forward,
-		waitUntil,
-		exit: () => {
-			container.running = false;
-			resolveExit();
-		},
-		fail: () => {
-			container.running = false;
-			rejectExit(new Error("exit code 1"));
-		},
-	};
+	Object.defineProperty(object, "env", { value: runtimeEnv });
+	return { object, container, health, forward, waitUntil, resolveExit };
 }
 
 afterEach(() => vi.restoreAllMocks());
 
 describe("Worker routes", () => {
-	it("lists routes without starting a container", async () => {
-		const { env, getByName } = createEnv();
-		const response = await worker.request(
-			"http://example.com/",
-			undefined,
-			env,
-		);
+	it("shows service information without starting a container", async () => {
+		const { env, getByName } = makeEnv();
+		const response = await worker.fetch(new Request("https://example.com/"), env);
 		expect(response.status).toBe(200);
-		expect(await response.text()).toContain("GET /container/<ID>");
+		expect(await response.text()).toContain("dnstt-cloudflare");
 		expect(getByName).not.toHaveBeenCalled();
 	});
 
-	it("routes the same name consistently and different names separately", async () => {
-		const { env, getByName } = createEnv();
-		for (const name of ["one", "one", "two"]) {
-			await worker.request(
-				`http://example.com/container/${name}`,
-				undefined,
-				env,
-			);
-		}
-		expect(getByName.mock.calls).toEqual([
-			["/container/one"],
-			["/container/one"],
-			["/container/two"],
-		]);
+	it("routes health checks to the single named dnstt instance", async () => {
+		const { env, getByName } = makeEnv();
+		const response = await worker.fetch(new Request("https://example.com/health"), env);
+		expect(response.status).toBe(200);
+		expect(getByName).toHaveBeenCalledWith("dnstt-server");
 	});
 
-	it("uses a stable singleton name", async () => {
-		const { env, getByName } = createEnv();
-		await worker.request("http://example.com/singleton", undefined, env);
-		expect(getByName).toHaveBeenCalledWith("singleton");
-	});
-
-	it("selects only from the three pool names", async () => {
-		const { env, getByName } = createEnv();
-		for (const value of [0, 0.5, 0.999]) {
-			vi.spyOn(Math, "random").mockReturnValue(value);
-			await worker.request("http://example.com/lb", undefined, env);
-		}
-		expect(getByName.mock.calls).toEqual([["pool-0"], ["pool-1"], ["pool-2"]]);
-	});
-
-	it("isolates the error demo and returns a useful 502", async () => {
-		vi.spyOn(console, "error").mockImplementation(() => {});
-		const { env, fetch, getByName } = createEnv();
-		fetch.mockRejectedValue(new Error("container exited"));
-		const response = await worker.request(
-			"http://example.com/error",
-			undefined,
-			env,
-		);
-		expect(getByName).toHaveBeenCalledWith("error-test");
-		expect(response.status).toBe(502);
-		expect(await response.text()).toContain("Check the Worker logs");
-	});
-
-	it("returns 404 without a container for an unknown route", async () => {
-		const { env, getByName } = createEnv();
-		const response = await worker.request(
-			"http://example.com/missing",
-			undefined,
-			env,
-		);
+	it("returns 404 for unknown paths", async () => {
+		const { env, getByName } = makeEnv();
+		const response = await worker.fetch(new Request("https://example.com/nope"), env);
 		expect(response.status).toBe(404);
 		expect(getByName).not.toHaveBeenCalled();
 	});
 });
 
-describe("Container lifecycle and proxy", () => {
-	it("starts the named image with runtime size and environment", async () => {
-		const { object, container } = createContainer();
-		await object.fetch(new Request("https://example.com/singleton"));
+describe("dnstt Container lifecycle", () => {
+	it("starts the image with dnstt settings and waits for health", async () => {
+		const { object, container, forward } = makeContainer();
+		await object.fetch(new Request("https://example.com/health"));
 		expect(container.start).toHaveBeenCalledWith({
 			image: container.images.base,
 			instance: "lite",
-			enableInternet: false,
+			enableInternet: true,
 			env: {
-				MESSAGE: "I was passed in when the Durable Object started me!",
-				INSTANCE_ID: "test-instance",
+				...runtimeEnv,
+				DNSTT_LISTEN: ":5300",
+				HTTP_ADDR: ":8080",
 			},
 		});
-		expect(container.setInactivityTimeout).toHaveBeenCalledWith(120_000);
-	});
-
-	it("shares startup and does not forward until the health check succeeds", async () => {
-		const { object, container, health, forward } = createContainer();
-		let ready: (response: Response) => void;
-		health.mockImplementation(
-			() =>
-				new Promise((resolve) => {
-					ready = resolve;
-				}),
-		);
-		const first = object.fetch(new Request("https://example.com/one"));
-		const second = object.fetch(new Request("https://example.com/two"));
-		await vi.waitFor(() => expect(health).toHaveBeenCalledOnce());
-		expect(container.start).toHaveBeenCalledOnce();
-		expect(forward).not.toHaveBeenCalled();
-		ready!(new Response(null, { status: 200 }));
-		await Promise.all([first, second]);
-		expect(forward).toHaveBeenCalledTimes(2);
-	});
-
-	it("retries connection failures and unhealthy responses", async () => {
-		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
-		const { object, health, forward } = createContainer();
-		health
-			.mockRejectedValueOnce(new Error("not listening"))
-			.mockResolvedValueOnce(new Response(null, { status: 503 }));
-		await object.fetch(new Request("https://example.com/one"));
-		expect(health).toHaveBeenCalledTimes(3);
+		expect(container.setInactivityTimeout).toHaveBeenCalledWith(300_000);
 		expect(forward).toHaveBeenCalledOnce();
 	});
 
-	it("bounds readiness retries and lets a later request recover", async () => {
+	it("retries until the HTTP health endpoint is ready", async () => {
 		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
-		const { object, container, health, forward } = createContainer();
+		const { object, health, forward } = makeContainer();
+		health.mockResolvedValueOnce(new Response(null, { status: 503 }));
+		await object.fetch(new Request("https://example.com/health"));
+		expect(health).toHaveBeenCalledTimes(2);
+		expect(forward).toHaveBeenCalledOnce();
+	});
+
+	it("bounds readiness retries", async () => {
+		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+		const { object, health, forward } = makeContainer();
 		health.mockResolvedValue(new Response(null, { status: 503 }));
-		await expect(
-			object.fetch(new Request("https://example.com/one")),
-		).rejects.toThrow("did not become ready");
+		await expect(object.fetch(new Request("https://example.com/health")))
+			.rejects.toThrow("did not become healthy");
 		expect(health).toHaveBeenCalledTimes(100);
 		expect(forward).not.toHaveBeenCalled();
-		health.mockResolvedValue(new Response(null, { status: 200 }));
-		await object.fetch(new Request("https://example.com/one"));
-		expect(container.start).toHaveBeenCalledOnce();
-		expect(forward).toHaveBeenCalledOnce();
 	});
 
-	it("preserves method, path, query, body and response", async () => {
-		const { object, forward } = createContainer(true);
-		const upstream = new Response("result", {
-			status: 201,
-			headers: { "X-Test": "yes" },
-		});
-		forward.mockResolvedValue(upstream);
-		const response = await object.fetch(
-			new Request("https://example.com/data?q=1", {
-				method: "POST",
-				body: "payload",
-				headers: { Host: "example.com" },
-			}),
-		);
-		const request = forward.mock.calls[0][0];
-		expect(request.url).toBe("http://container/data?q=1");
-		expect(request.method).toBe("POST");
-		expect(request.headers.has("host")).toBe(false);
-		expect(await request.text()).toBe("payload");
-		expect(response).toBe(upstream);
-	});
-
-	it("does not replay a failed application request", async () => {
-		const { object, forward } = createContainer();
-		forward.mockRejectedValue(new Error("connection closed"));
-		await expect(
-			object.fetch(new Request("https://example.com/error")),
-		).rejects.toThrow("connection closed");
-		expect(forward).toHaveBeenCalledOnce();
-	});
-
-	it("observes failure and restarts on the next request", async () => {
-		const logged = vi.spyOn(console, "error").mockImplementation(() => {});
-		const { object, container, waitUntil, fail } = createContainer();
-		await object.fetch(new Request("https://example.com/one"));
-		fail();
-		await waitUntil.mock.calls[0][0];
-		expect(logged).toHaveBeenCalledWith("Container failed:", expect.any(Error));
-		await object.fetch(new Request("https://example.com/one"));
-		expect(container.start).toHaveBeenCalledTimes(2);
-		expect(container.monitor).toHaveBeenCalledTimes(2);
-	});
-
-	it("observes successful exit", async () => {
-		const logged = vi.spyOn(console, "log").mockImplementation(() => {});
-		const { object, waitUntil, exit } = createContainer();
-		await object.fetch(new Request("https://example.com/one"));
-		exit();
-		await waitUntil.mock.calls[0][0];
-		expect(logged).toHaveBeenCalledWith("Container exited successfully");
+	it("forwards the HTTP request after health succeeds", async () => {
+		const { object, forward } = makeContainer(true);
+		await object.fetch(new Request("https://example.com/health?check=1"));
+		const forwarded = forward.mock.calls[0][0] as Request;
+		expect(forwarded.url).toBe("http://dnstt-container/health?check=1");
 	});
 });

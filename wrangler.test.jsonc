@@ -1,15 +1,13 @@
 {
 	"$schema": "node_modules/wrangler/config-schema.json",
-	"name": "containers-template-test",
+	"name": "dnstt-cloudflare-test",
 	"main": "src/index.ts",
-	"compatibility_date": "2025-10-08",
+	"compatibility_date": "2026-12-13",
 	"compatibility_flags": ["nodejs_compat"],
-	// Unit tests replace only the container and namespace boundaries.
-	// Keep Docker out of these tests; exercise the real image with wrangler dev.
 	"durable_objects": {
-		"bindings": [{ "name": "MY_CONTAINER", "class_name": "MyContainer" }]
+		"bindings": [{ "name": "MY_CONTAINER", "class_name": "DnsttContainer" }]
 	},
 	"exports": {
-		"MyContainer": { "type": "durable-object", "storage": "sqlite" }
+		"DnsttContainer": { "type": "durable-object", "storage": "sqlite" }
 	}
 }
