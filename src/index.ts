@@ -1,124 +1,95 @@
 import { DurableObject } from "cloudflare:workers";
-import { Hono } from "hono";
 
 const PORT = 8080;
-const INACTIVITY_TIMEOUT_MS = 2 * 60 * 1000;
-const POOL_SIZE = 3;
+const INACTIVITY_TIMEOUT_MS = 5 * 60 * 1000;
 
-export class MyContainer extends DurableObject<Env> {
+export class DnsttContainer extends DurableObject<Env> {
 	private starting: Promise<void> | undefined;
 	private monitoring: Promise<void> | undefined;
 
 	constructor(ctx: DurableObjectState, env: Env) {
 		super(ctx, env);
-		const container = ctx.container;
-		if (container?.running) {
-			// Restore the timeout and exit monitoring after a DO restart.
+		if (ctx.container?.running) {
 			void ctx.blockConcurrencyWhile(() =>
-				container.setInactivityTimeout(INACTIVITY_TIMEOUT_MS),
+				ctx.container!.setInactivityTimeout(INACTIVITY_TIMEOUT_MS),
 			);
 			this.observeExit();
 		}
 	}
 
 	async fetch(request: Request): Promise<Response> {
-		// Share startup across concurrent requests, including after a failed attempt.
-		this.starting ??= this.startAndWaitForPort().finally(() => {
+		this.starting ??= this.startAndWaitForHealth().finally(() => {
 			this.starting = undefined;
 		});
 		await this.starting;
-
 		const url = new URL(request.url);
 		url.protocol = "http:";
-		url.host = "container";
+		url.host = "dnstt-container";
 		const forwarded = new Request(url, request);
 		forwarded.headers.delete("host");
 		return this.ctx.container!.getTcpPort(PORT).fetch(forwarded);
 	}
 
-	private async startAndWaitForPort(): Promise<void> {
+	private async startAndWaitForHealth(): Promise<void> {
 		const container = this.ctx.container!;
 		if (!container.running) {
 			container.start({
 				image: container.images.base,
 				instance: "lite",
-				enableInternet: false,
+				enableInternet: true,
 				env: {
-					MESSAGE: "I was passed in when the Durable Object started me!",
-					INSTANCE_ID: this.ctx.id.toString(),
+					DNSTT_DOMAIN: this.env.DNSTT_DOMAIN,
+					DNSTT_UPSTREAM: this.env.DNSTT_UPSTREAM,
+					DNSTT_PRIVATE_KEY: this.env.DNSTT_PRIVATE_KEY,
+					DNSTT_LISTEN: ":5300",
+					HTTP_ADDR: ":8080",
 				},
 			});
 		}
 		this.observeExit();
 		await container.setInactivityTimeout(INACTIVITY_TIMEOUT_MS);
-
-		// running means startup was requested, not that the HTTP server is ready.
 		const port = container.getTcpPort(PORT);
 		for (let attempt = 0; attempt < 100; attempt++) {
 			try {
-				const response = await port.fetch("http://container/health", {
+				const response = await port.fetch("http://dnstt-container/health", {
 					signal: AbortSignal.timeout(1000),
 				});
 				await response.body?.cancel();
 				if (response.ok) return;
-			} catch {
-				// The port may not be listening yet. Retry the readiness probe only.
-			}
+			} catch {}
 			await scheduler.wait(200);
 		}
-		throw new Error("Container did not become ready on port 8080");
+		throw new Error("dnstt Container did not become healthy on TCP port 8080");
 	}
 
 	private observeExit(): void {
 		if (this.monitoring) return;
-		this.monitoring = this.ctx
-			.container!.monitor()
-			.then(() => console.log("Container exited successfully"))
-			.catch((error: unknown) => console.error("Container failed:", error))
-			.finally(() => {
-				this.monitoring = undefined;
-			});
+		this.monitoring = this.ctx.container!.monitor()
+			.then(() => console.log("dnstt Container exited"))
+			.catch((error: unknown) => console.error("dnstt Container failed:", error))
+			.finally(() => { this.monitoring = undefined; });
 		this.ctx.waitUntil(this.monitoring);
 	}
 }
 
-const app = new Hono<{ Bindings: Env }>();
+export interface Env {
+	MY_CONTAINER: DurableObjectNamespace<DnsttContainer>;
+	DNSTT_DOMAIN: string;
+	DNSTT_UPSTREAM: string;
+	DNSTT_PRIVATE_KEY: string;
+}
 
-app.get("/", (c) =>
-	c.text(
-		"Available endpoints:\n" +
-			"GET /container/<ID> - Route to a named container\n" +
-			"GET /lb - Route to one of three container instances\n" +
-			"GET /error - Exit a dedicated test container with an error\n" +
-			"GET /singleton - Route to the same container instance",
-	),
-);
-
-app.get("/container/:id", (c) =>
-	c.env.MY_CONTAINER.getByName(`/container/${c.req.param("id")}`).fetch(
-		c.req.raw,
-	),
-);
-
-app.get("/error", (c) =>
-	c.env.MY_CONTAINER.getByName("error-test").fetch(c.req.raw),
-);
-
-app.get("/lb", (c) => {
-	const index = Math.floor(Math.random() * POOL_SIZE);
-	return c.env.MY_CONTAINER.getByName(`pool-${index}`).fetch(c.req.raw);
-});
-
-app.get("/singleton", (c) =>
-	c.env.MY_CONTAINER.getByName("singleton").fetch(c.req.raw),
-);
-
-app.onError((error, c) => {
-	console.error("Container request failed:", error);
-	return c.text(
-		"Container request failed. Check the Worker logs and retry.",
-		502,
-	);
-});
-
-export default app;
+export default {
+	async fetch(request: Request, env: Env): Promise<Response> {
+		const url = new URL(request.url);
+		if (url.pathname === "/") {
+			return new Response("dnstt-cloudflare\nGET /health - check the container process\n", {
+				headers: { "content-type": "text/plain; charset=utf-8" },
+			});
+		}
+		if (url.pathname === "/health") {
+			return env.MY_CONTAINER.getByName("dnstt-server").fetch(request);
+		}
+		return new Response("Not found\n", { status: 404 });
+	},
+};
