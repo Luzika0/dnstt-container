@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"sync/atomic"
 	"time"
 )
 
@@ -51,7 +52,7 @@ func main() {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-		if cmd.ProcessState != nil {
+		if processExited.Load() {
 			http.Error(w, "dnstt process has exited", http.StatusServiceUnavailable)
 			return
 		}
@@ -70,8 +71,13 @@ func main() {
 			serverErr <- err
 		}
 	}()
+	var processExited atomic.Bool
 	childErr := make(chan error, 1)
-	go func() { childErr <- cmd.Wait() }()
+	go func() {
+		err := cmd.Wait()
+		processExited.Store(true)
+		childErr <- err
+	}()
 	select {
 	case err := <-childErr:
 		if err != nil { log.Printf("dnstt-server exited: %v", err); os.Exit(1) }
