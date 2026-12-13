@@ -50,6 +50,7 @@ func main() {
 	if err := cmd.Start(); err != nil { log.Fatalf("start dnstt-server: %v", err) }
 	log.Printf("dnstt-server started: UDP %s, zone %s, TCP upstream %s", listenAddr, domain, upstream)
 
+	var processExited atomic.Bool
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		if processExited.Load() {
@@ -71,7 +72,6 @@ func main() {
 			serverErr <- err
 		}
 	}()
-	var processExited atomic.Bool
 	childErr := make(chan error, 1)
 	go func() {
 		err := cmd.Wait()
